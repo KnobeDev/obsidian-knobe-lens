@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { carriedFields, sealKnobe, SealFields } from "../src/seal";
+import { carriedFields, sealKnobe, SealFields, wouldReplaceUnreadableSeal } from "../src/seal";
 import { verify } from "../src/lens-core";
 
 const FM = `---\ntitle: "x"\nspec_version: "1.0"\n---`;
@@ -55,5 +55,35 @@ describe("carriedFields", () => {
     const garbage = `${FM}\n\nbody\n\n-----BEGIN KNOBE B64-----\nZm9v\n-----END KNOBE B64-----\n`;
     expect((await verify(garbage)).state).toBe("unreadable");
     expect(await carriedFields(garbage)).toEqual({});
+  });
+});
+
+describe("wouldReplaceUnreadableSeal", () => {
+  const sealed = () => sealKnobe(FM, "body text", fields({ parents: ["a".repeat(64)] }));
+
+  it("is false for a note with no seal, even one that names the marker", async () => {
+    expect(await wouldReplaceUnreadableSeal("# a note\n")).toBe(false);
+    expect(await wouldReplaceUnreadableSeal("# a note\n\nIt mentions -----BEGIN KNOBE B64----- in passing.\n")).toBe(false);
+  });
+
+  it("is false for an intact seal and for a tampered but readable one", async () => {
+    const note = await sealed();
+    expect(await wouldReplaceUnreadableSeal(note)).toBe(false);
+    const failed = tamperToFailed(note);
+    expect((await verify(failed)).state).toBe("failed");
+    expect(await wouldReplaceUnreadableSeal(failed)).toBe(false);
+  });
+
+  it("is true for a doubled-CR note, whose fields could not be carried over", async () => {
+    const doubled = (await sealed()).replace(/\n/g, "\r\r\n");
+    expect((await verify(doubled)).state).toBe("unreadable");
+    expect(await carriedFields(doubled)).toEqual({});
+    expect(await wouldReplaceUnreadableSeal(doubled)).toBe(true);
+  });
+
+  it("is true when the block at the end does not decode", async () => {
+    const note = `${FM}\n\nbody\n\n-----BEGIN KNOBE B64-----\n!!!not base64!!!\n-----END KNOBE B64-----\n`;
+    expect((await verify(note)).state).toBe("unreadable");
+    expect(await wouldReplaceUnreadableSeal(note)).toBe(true);
   });
 });

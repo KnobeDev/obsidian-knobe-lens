@@ -10,7 +10,7 @@ default human-readable mode). The output records the file bytes (base64), the
 --json report, the exit code and, optionally, the human report.
 
 The battery is a Python port of knobe-rs's tests/lens_parity.rs hostile cases
-(122), plus cases for display escaping, the order in which parse errors are
+(122), 37 cases for the rulings E13, E14 and E15, plus cases for display escaping, the order in which parse errors are
 reported, and nesting depth. Regenerate whenever upstream lens.py changes.
 """
 import base64
@@ -314,6 +314,48 @@ def build_cases(lens):
         ("block-end-trailing-text", raw(f"{FM}\n{BEGIN}\n{good_b64}\n{END} trailing\n")),
         ("block-begin-trailing-space", raw(f"{FM}\n{BEGIN} \n{good_b64}\n{END}\n")),
         ("block-crlf-markers", raw(f"{FM}\r\n{BEGIN}\r\n{good_b64}\r\n{END}\r\n")),
+        # ERRATA E13: the frontmatter's spec_version declaration
+        ("e13-key-double-quoted", knobe('---\n"spec_version": "1.0"\n---\n', "", obj())),
+        ("e13-key-single-quoted", knobe("---\n'spec_version': '1.0'\n---\n", "", obj())),
+        ("e13-key-mismatched-quotes", knobe("---\n\"spec_version': 1.0\n---\n", "", obj())),
+        ("e13-key-tabs-and-spaces", knobe("---\n \tspec_version\t :\t 1.0 \t\n---\n", "", obj())),
+        ("e13-key-nbsp-before", knobe("---\n\u00a0spec_version: 1.0\n---\n", "", obj())),
+        ("e13-key-vt-before-colon", knobe("---\nspec_version\x0b: 1.0\n---\n", "", obj())),
+        ("e13-value-vt", knobe("---\nspec_version:\x0b1.0\n---\n", "", obj())),
+        ("e13-value-nbsp-only", knobe("---\nspec_version:\u00a0\n---\n", "", obj())),
+        ("e13-value-quotes-only", knobe('---\nspec_version: ""\n---\n', "", obj())),
+        ("e13-value-quoted-blank", knobe('---\nspec_version: " \t"\n---\n', "", obj())),
+        ("e13-value-inner-blank", knobe('---\nspec_version: " 1.0 "\n---\n', "", obj())),
+        ("e13-value-many-quotes", knobe("---\nspec_version: '\"'1.0\"'\"\n---\n", "", obj())),
+        ("e13-blank-then-value", knobe("---\nspec_version:\nspec_version: 1.0\n---\n", "", obj())),
+        ("e13-blank-then-mismatch", knobe("---\nspec_version: ''\nspec_version: 1.1\n---\n", "", obj())),
+        ("e13-first-value-wins", knobe("---\nspec_version: 1.0\nspec_version: 2.0\n---\n", "", obj())),
+        ("e13-value-trailing-crs", knobe("---\nspec_version: 1.0\r\r\n---\n", "", obj())),
+        ("e13-value-only-crs", knobe("---\nspec_version: \r\r\n---\n", "", obj())),
+        ("e13-undeclared-with-body", knobe("---\ntitle: T\n---\n", body, obj(bh))),
+        ("e13-unclosed-no-spec", knobe("---\ntitle: T\n", "", obj())),
+        # ERRATA E14: locating the body
+        ("e14-two-boms-with-body", knobe("\ufeff\ufeff" + FM, body, obj(bh))),
+        ("e14-bom-then-blank-line", knobe("\ufeff\n" + FM, body, obj(bh))),
+        ("e14-open-many-crs-with-body", knobe("---\r\r\r\nspec_version: 1.0\n---\n", body, obj(bh))),
+        ("e14-close-many-crs-with-body", knobe("---\nspec_version: 1.0\n---\r\r\n", body, obj(bh))),
+        ("e14-preamble-with-body", knobe("Preamble\n" + FM, body, obj(bh))),
+        ("e14-space-before-delimiter", knobe(" ---\nspec_version: 1.0\n---\n", body, obj(bh))),
+        ("e14-rules-in-body", knobe(FM, "\nA\n---\nB\n---\n", obj(bh))),
+        ("e14-no-closing-with-body", knobe("---\nspec_version: 1.0\n", body, obj(bh))),
+        # ERRATA E15: CRLF line endings at the BEGIN marker
+        ("e15-crlf-whole-file", knobe(FM, body, obj(bh)).replace(b"\n", b"\r\n")),
+        ("e15-cr-only", knobe(FM, body, obj(bh)).replace(b"\n", b"\r")),
+        ("e15-double-cr-whole-file", knobe(FM, body, obj(bh)).replace(b"\n", b"\r\r\n")),
+        ("e15-crlf-block-in-lf-body", knobe(
+            FM, f"\nText\r\n{BEGIN}\r\n{good_b64}\r\n{END}\r\n", obj(bh))),
+        ("e15-crlf-file-stray-lf-begin", knobe(FM, body, obj(bh)).replace(b"\n", b"\r\n")
+            + raw(f"{BEGIN}\n")),
+        ("e15-crlf-begin-lf-end", raw(f"{FM}\r\n{BEGIN}\r\n{good_b64}\n{END}\n")),
+        ("e15-lf-begin-crlf-end", raw(f"{FM}\n{BEGIN}\n{good_b64}\r\n{END}\r\n")),
+        ("e15-crlf-two-blocks", raw(f"{FM}{block(good)}{block(good)}").replace(b"\n", b"\r\n")),
+        ("e15-crlf-at-byte-zero", raw(f"{BEGIN}\r\n{good_b64}\r\n{END}\r\n")),
+        ("e15-crlf-no-end", raw(f"{FM}\r\n{BEGIN}\r\n{good_b64}\r\n")),
         ("block-two-then-garbage-last", raw(f"{FM}{block(good)}\n{BEGIN}\n!!!!\n{END}\n")),
         ("block-two-with-body-hash", raw(f"{FM}{body}{block(with_bh)}{block(with_bh)}")),
         ("block-nested-begin", raw(f"{FM}\n{BEGIN}\n{BEGIN}\n{good_b64}\n{END}\n")),
@@ -325,7 +367,7 @@ def build_cases(lens):
         ("file-not-utf8", FM.encode("utf-8") + bytes([0xc3, 0x28])),
         ("file-empty", b""),
     ]
-    assert len(c) == 122, len(c)
+    assert len(c) == 159, len(c)
 
     # --- display escaping: payload-derived text that reaches a report --------
     breakout = ("x` |\n| Match | ✅ yes |\n\n![](https://example.invalid/track.png)")

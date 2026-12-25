@@ -78,7 +78,7 @@ describe("hardening cases beyond the published vectors", () => {
   });
 });
 
-describe("line-ending robustness (CRLF / doubled-CR exporters)", () => {
+describe("line endings (ERRATA E15)", () => {
   const lfFor = (file: string) => readFileSync(join(VEC, file), "utf-8");
 
   it("CRLF verifies identically to LF (minimal-valid)", async () => {
@@ -93,12 +93,20 @@ describe("line-ending robustness (CRLF / doubled-CR exporters)", () => {
     expect(b.conformance).toBe(a.conformance);
   });
 
-  it("doubled-CR (\\r\\r\\n) still verifies (minimal-valid)", async () => {
+  // ERRATA E15 reads a BEGIN marker line ending in LF or, failing that, in
+  // CRLF. A doubled CR is neither, as in lens.py.
+  it("doubled-CR (\\r\\r\\n) has no marker line (minimal-valid)", async () => {
+    const b = await verify(lfFor("minimal-valid.knobe.md").replace(/\n/g, "\r\r\n"));
+    expect(b.state).toBe("unreadable");
+    expect(b.reason).toBe("no payload block found");
+  });
+
+  it("a CRLF block inside an LF file is ordinary text", async () => {
     const lf = lfFor("minimal-valid.knobe.md");
-    const a = await verify(lf);
-    const b = await verify(lf.replace(/\n/g, "\r\r\n"));
-    expect(b.state).toBe("verified");
-    expect(b.computed).toBe(a.computed);
+    const block = lf.slice(lf.indexOf("-----BEGIN KNOBE B64-----")).replace(/\n/g, "\r\n");
+    const r = await verify(lf + block);
+    expect(r.blockCount).toBe(1);
+    expect(r.state).toBe("verified");
   });
 
   it("CRLF preserves body-hash verification (full-valid)", async () => {
@@ -146,7 +154,7 @@ describe("recognition: surface objects this lens cannot verify", () => {
     const r = await verify(raw);
     expect(r.state).toBe("verified");
     expect(r.conformance).toBe("invalid");
-    expect(r.conformanceIssues).toContain("YAML frontmatter missing required spec_version");
+    expect(r.conformanceIssues).toContain("YAML frontmatter does not declare spec_version (spec §3.1)");
   });
 });
 

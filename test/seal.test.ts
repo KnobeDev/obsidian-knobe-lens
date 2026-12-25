@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { mergePayloadFields, parentReceipt, sealKnobe, splitNote, SealFields } from "../src/seal";
+import { mergePayloadFields, parentReceipt, sealKnobe, splitNote, SealFields, UnassignedCodePointError } from "../src/seal";
 import { verify } from "../src/lens-core";
 
 const FM = `---\ntitle: "Round Trip"\nspec_version: "1.0"\n---`;
@@ -136,5 +136,46 @@ describe("sealer round-trips through the verifier", () => {
       relationship: "supersedes",
       title: "Earlier edition",
     });
+  });
+});
+
+describe("the sealer refuses unassigned code points in the payload", () => {
+  const UNASSIGNED = "\u0378"; // never assigned; in Unicode's reserved Greek gap
+  const refusal = async (p: Promise<string>): Promise<unknown> => p.then(() => null, (e: unknown) => e);
+
+  it("refuses one in a text field and names it", async () => {
+    const e = await refusal(sealKnobe(FM, BODY, { ...fields(), title: `Round ${UNASSIGNED} Trip` }));
+    expect(e).toBeInstanceOf(UnassignedCodePointError);
+    expect((e as UnassignedCodePointError).codePoint).toBe("U+0378");
+  });
+
+  it("refuses one in a nested value, a list item and a key", async () => {
+    const nested = { ...fields(), attribution: { sources: [{ author: `A${UNASSIGNED}`, contribution: "authorship" }] } };
+    expect(await refusal(sealKnobe(FM, BODY, nested))).toBeInstanceOf(UnassignedCodePointError);
+    const listed = { ...fields(), ext_tags: ["fine", UNASSIGNED] } as SealFields;
+    expect(await refusal(sealKnobe(FM, BODY, listed))).toBeInstanceOf(UnassignedCodePointError);
+    const keyed = { ...fields(), [`ext_${UNASSIGNED}`]: "v" } as SealFields;
+    expect(await refusal(sealKnobe(FM, BODY, keyed))).toBeInstanceOf(UnassignedCodePointError);
+  });
+
+  it("names an astral code point with all its digits", async () => {
+    const e = await refusal(sealKnobe(FM, BODY, { ...fields(), summary: "\u{E0080}" }));
+    expect((e as UnassignedCodePointError).codePoint).toBe("U+E0080");
+  });
+
+  it("seals a body that holds one, because the body hash uses no NFC", async () => {
+    const r = await verify(await sealKnobe(FM, `text ${UNASSIGNED} text`, fields()));
+    expect(r.state).toBe("verified");
+    expect(r.bodyVerified).toBe("yes");
+  });
+
+  it("refuses that body when a copy of it is embedded in the payload", async () => {
+    const e = await refusal(sealKnobe(FM, `text ${UNASSIGNED} text`, fields(), { embedBody: true }));
+    expect(e).toBeInstanceOf(UnassignedCodePointError);
+  });
+
+  it("still seals assigned text from many scripts, emoji and private-use characters", async () => {
+    const f = { ...fields(), title: "é 日本語 العربية 🧪 \uE000", summary: "e\u0301" };
+    expect((await verify(await sealKnobe(FM, BODY, f))).state).toBe("verified");
   });
 });

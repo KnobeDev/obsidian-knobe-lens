@@ -13,6 +13,8 @@ import {
   resolveSealFields,
   sealKnobe,
   splitNote,
+  wouldReplaceUnreadableSeal,
+  UnassignedCodePointError,
   SealFields,
   ResealComment,
 } from "./seal";
@@ -233,6 +235,18 @@ export default class KnobeLensPlugin extends Plugin {
     }
   }
 
+  /** What to tell the user when a seal step threw: the reason when it is one
+   *  they can act on, otherwise the generic line for that step. */
+  private static sealFailureMessage(e: unknown, generic: string): string {
+    if (e instanceof UnassignedCodePointError) {
+      return `Not sealed: the details contain ${e.codePoint}, a character this version of Obsidian does not recognize, so verifiers could disagree about the seal. Remove it, or update Obsidian.`;
+    }
+    return generic;
+  }
+
+  private static readonly UNREADABLE_SEAL_NOTICE =
+    "Not re-sealed: KNOBE Lens can't read this note's seal. To seal the note afresh, remove the old payload block first.";
+
   /** Prompt for KNOBE details — prefilled from settings/frontmatter, or from
    *  the note's existing seal — and seal the result straight into the note. */
   async openSealPrompt(file: TFile): Promise<void> {
@@ -241,6 +255,10 @@ export default class KnobeLensPlugin extends Plugin {
       const raw = await this.app.vault.read(file);
       if (this.isForeignKnobe(raw)) {
         new Notice("This note is a KNOBE.AI 0.1 object; KNOBE Lens seals the PEM/B64 format. Re-sealing would corrupt it.");
+        return;
+      }
+      if (await wouldReplaceUnreadableSeal(raw)) {
+        new Notice(KnobeLensPlugin.UNREADABLE_SEAL_NOTICE);
         return;
       }
       const alreadySealed = raw.includes(KNOBE_BEGIN_B64);
@@ -260,13 +278,14 @@ export default class KnobeLensPlugin extends Plugin {
             this.cancelScheduledReseal(file.path);
             // Re-read: the note may have kept changing while the prompt was open.
             const latest = await this.app.vault.read(file);
+            if (await wouldReplaceUnreadableSeal(latest)) return KnobeLensPlugin.UNREADABLE_SEAL_NOTICE;
             const sealed = await this.buildSealed(file, latest, overrides);
             if (sealed !== latest) await this.app.vault.modify(file, sealed);
             new Notice(`Sealed "${overrides.title}" as KNOBE`);
             return null;
           } catch (e) {
             console.error("[knobe-lens] save-with-knobe failed:", e);
-            return "Sealing failed — see the developer console.";
+            return KnobeLensPlugin.sealFailureMessage(e, "Sealing failed — see the developer console.");
           }
         },
       }).open();
@@ -344,6 +363,10 @@ export default class KnobeLensPlugin extends Plugin {
         new Notice("This note is a KNOBE.AI 0.1 object; KNOBE Lens seals the PEM/B64 format. Re-sealing would corrupt it.");
         return;
       }
+      if (await wouldReplaceUnreadableSeal(raw)) {
+        new Notice(KnobeLensPlugin.UNREADABLE_SEAL_NOTICE);
+        return;
+      }
       const sealed = await this.buildSealed(file, raw);
       const title = this.fieldsFor(file).title;
       if (sealed !== raw) {
@@ -354,7 +377,7 @@ export default class KnobeLensPlugin extends Plugin {
       }
     } catch (e) {
       console.error("[knobe-lens] sealFile failed:", e);
-      new Notice("Sealing failed — see the developer console.");
+      new Notice(KnobeLensPlugin.sealFailureMessage(e, "Sealing failed — see the developer console."));
     }
   }
 
@@ -382,7 +405,7 @@ export default class KnobeLensPlugin extends Plugin {
       new Notice("Promoted to trusted — re-sealed; previous object recorded as parent.");
     } catch (e) {
       console.error("[knobe-lens] promote failed:", e);
-      new Notice("Promote failed — see the developer console.");
+      new Notice(KnobeLensPlugin.sealFailureMessage(e, "Promote failed — see the developer console."));
     }
   }
 
@@ -439,7 +462,7 @@ export default class KnobeLensPlugin extends Plugin {
       new Notice(`Reverified and resealed "${this.fieldsFor(file).title}".`);
     } catch (e) {
       console.error("[knobe-lens] resealWithComment failed:", e);
-      new Notice("Reverify failed — see the developer console.");
+      new Notice(KnobeLensPlugin.sealFailureMessage(e, "Reverify failed — see the developer console."));
     }
   }
 

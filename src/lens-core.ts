@@ -2,13 +2,13 @@
  * lens-core.ts — KNOBE Protocol v1 verifier.
  *
  * A faithful TypeScript port of the reference verifier lens.py (knobe.org/lens.py),
- * in step with KnobeOne/knobe-protocol main 6132595 (PR #11 hostile input,
- * PR #12 and ERRATA E12) and with the display escaping of the pending upstream
- * safe() fix. Every verdict, hash, reason and conformance issue is gated against
- * lens.py's own output on the published vectors (test/lens-core.test.ts) and on a
- * battery of crafted files (test/lens-parity.test.ts), which also pins the two
- * places this port deliberately differs: CR-tolerant block markers, and
- * frontmatter that must declare spec_version (spec §3.1).
+ * in step with lens.py as it stands in KnobeOne/knobe-protocol PR #52 (249b1a9):
+ * PR #11 hostile input, PR #12 and ERRATA E12, the display escaping of safe(),
+ * and the rulings E13 (the frontmatter's spec_version), E14 (locating the body)
+ * and E15 (CRLF line endings at the BEGIN marker). Every verdict, hash, reason
+ * and conformance issue is gated against lens.py's own output on the published
+ * vectors (test/lens-core.test.ts) and on a battery of crafted files
+ * (test/lens-parity.test.ts).
  *
  * Integrity, not truth: a `verified` status proves only that the sealed payload
  * is byte-intact. It does not prove the content is true, safe, or appropriate.
@@ -88,24 +88,51 @@ const ISO_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 // Upper bound on the note size we'll attempt to verify (1 MB). Sealed KNOBE
-// notes are tens of KB; this caps the cost of the block-extraction regexes on
-// adversarial input rather than freezing the UI thread.
+// notes are tens of KB; this caps the work a single note can ask of the UI thread.
 const MAX_RAW_BYTES = 1_000_000;
 
 // Canonical block markers. The verifier ONLY treats the B64 form as sealed.
 export const KNOBE_BEGIN_B64 = "-----BEGIN KNOBE B64-----";
 export const KNOBE_END_B64 = "-----END KNOBE B64-----";
 
-// Block matching tolerates CR (`\r\n` and the doubled `\r\r\n` some exporters
-// emit): every `\r*` matches the empty string on pure-LF input, so the 9
-// reference vectors are byte-for-byte unaffected. lens.py matches LF only and
-// reports such a file unreadable; test/lens-parity.test.ts pins the difference.
-const BLOCK_RE = /(?:^|\r*\n)-----BEGIN KNOBE B64-----\r*\n([\s\S]*?)\r*\n-----END KNOBE B64-----/g;
 // Legacy/non-B64 marker (older or newer spec variants). Detected ONLY to surface
-// such objects in the dashboard with a reason — never accepted as a sealed block.
-const BARE_BLOCK_RE = /(?:^|\r*\n)-----BEGIN KNOBE B-----\r*\n([\s\S]*?)\r*\n-----END KNOBE B-----/g;
-// Body extraction marker, CR-tolerant. Used via lastBodyMarkerStart().
-const BODY_MARKER_RE = /\r*\n-----BEGIN KNOBE B64-----\r*\n/g;
+// such objects in the dashboard with a reason, never accepted as a sealed block.
+const BARE_BEGIN = "-----BEGIN KNOBE B-----";
+const BARE_END = "-----END KNOBE B-----";
+
+/** lens.py _begin_marker_eol(): the line ending BEGIN marker lines are read
+ *  with. A bare LF if any line of the file is the marker text followed by LF
+ *  with no CR before it, otherwise CRLF (ERRATA E15). Lines are found by LF, so
+ *  a file that uses CR alone as its line ending has no marker line in either form. */
+function beginMarkerEol(raw: string, begin: string): "\n" | "\r\n" {
+  const lfLine = begin + "\n";
+  return raw.startsWith(lfLine) || raw.includes("\n" + lfLine) ? "\n" : "\r\n";
+}
+
+/** Every block, as lens.py's
+ *  re.findall(r'(?:^|\n)' + begin + eol + r'(.*?)\n' + end, raw, re.DOTALL).
+ *  Plain string searches, each starting where the last one stopped, so a file of
+ *  BEGIN marker lines with no END marker is scanned once, not once per line. */
+function findBlocks(raw: string, begin: string, end: string, eol: string): string[] {
+  const open = begin + eol;
+  const close = "\n" + end;
+  const blocks: string[] = [];
+  let pos = 0;
+  for (;;) {
+    let content: number;
+    if (pos === 0 && raw.startsWith(open)) content = open.length;
+    else {
+      const at = raw.indexOf("\n" + open, pos);
+      if (at === -1) break;
+      content = at + 1 + open.length;
+    }
+    const stop = raw.indexOf(close, content);
+    if (stop === -1) break; // no END marker after this BEGIN line, so none after a later one
+    blocks.push(raw.slice(content, stop));
+    pos = stop + close.length;
+  }
+  return blocks;
+}
 
 // KNOBE.AI HTML-comment envelope (knobe_version 0.1): a JSON payload inside a
 // <script> tag, delimited by HTML comments, with a self-describing integrity
@@ -125,14 +152,11 @@ const CLAIM_JOIN_SEP = "\n---\n";
 const KNOBE_MARKER_RE = /-----BEGIN KNOBE B(?:64)?-----|<!--\s*KNOBE_PAYLOAD_START\s*-->/;
 export const hasKnobeMarker = (raw: string): boolean => KNOBE_MARKER_RE.test(raw);
 
-/** Index of the last body marker (start of the `\r*\n` run), or -1. CR-tolerant
- *  replacement for `raw.lastIndexOf(BODY_MARKER)`. */
-function lastBodyMarkerStart(raw: string): number {
-  const re = new RegExp(BODY_MARKER_RE.source, "g");
-  let idx = -1;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) idx = m.index;
-  return idx;
+/** The text before the last BEGIN marker line, read with the file's marker
+ *  line ending; "" when no line before the marker exists (a block at offset 0). */
+function textBeforeLastMarker(raw: string): string | null {
+  const idx = raw.lastIndexOf("\n" + KNOBE_BEGIN_B64 + beginMarkerEol(raw, KNOBE_BEGIN_B64));
+  return idx === -1 ? null : raw.slice(0, idx);
 }
 
 const isObj = (x: unknown): x is Record<string, unknown> =>
@@ -200,7 +224,6 @@ const decodeUtf8 = (bytes: Uint8Array): string =>
 const PY_SPACE = new Set([0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x85,
   0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009,
   0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000]);
-const PY_WS = "[" + [...PY_SPACE].map((c) => "\\u" + hex(c, 4)).join("") + "]";
 
 function pyStrip(s: string): string {
   let a = 0, b = s.length;
@@ -209,43 +232,88 @@ function pyStrip(s: string): string {
   return s.slice(a, b);
 }
 
-function normalizeBody(text: string): string {
-  const lf = pyStrip(text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  return lf.split("\n").map((line) => line.replace(/[ \t]+$/g, "")).join("\n");
+/** s without the characters of `chars` at its end: Python's s.rstrip(chars).
+ *  A loop, because an end-anchored expression such as /\r+$/ retries from every
+ *  character of a long run that does not reach the end of the string. */
+function rstripChars(s: string, chars: string): string {
+  let b = s.length;
+  while (b > 0 && chars.includes(s[b - 1])) b--;
+  return b === s.length ? s : s.slice(0, b);
 }
 
+/** Python's s.strip(chars). */
+function stripChars(s: string, chars: string): string {
+  const t = rstripChars(s, chars);
+  let a = 0;
+  while (a < t.length && chars.includes(t[a])) a++;
+  return a === 0 ? t : t.slice(a);
+}
+
+function normalizeBody(text: string): string {
+  const lf = pyStrip(text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return lf.split("\n").map((line) => rstripChars(line, " \t")).join("\n");
+}
+
+const BOM = "\ufeff";
+const DELIMITER = "---";
+// The only whitespace the frontmatter's spec_version line allows (ERRATA E13).
+const YAML_BLANK = " \t";
+const SPEC_VERSION_KEYS = ["spec_version", '"spec_version"', "'spec_version'"];
+
+/** lens.py _find_body_start(): the offset just after the closing '---' line, or
+ *  null when `pre` does not open with a '---' line. One leading U+FEFF is skipped
+ *  and trailing CRs on the delimiter lines are ignored, the same test
+ *  parseFrontmatter applies (ERRATA E14). */
 function findBodyStart(pre: string): number | null {
-  if (!(pre.startsWith("---\n") || pre.startsWith("---\r\n"))) return null;
-  let idx = pre.indexOf("\n") + 1;
+  const off = pre.startsWith(BOM) ? 1 : 0;
+  const nl0 = pre.indexOf("\n", off);
+  if (nl0 === -1 || rstripChars(pre.slice(off, nl0), "\r") !== DELIMITER) return null;
+  let idx = nl0 + 1;
   for (;;) {
     const nl = pre.indexOf("\n", idx);
     const line = nl !== -1 ? pre.slice(idx, nl) : pre.slice(idx);
-    if (line.replace(/\r+$/, "") === "---") return nl !== -1 ? nl + 1 : pre.length;
+    if (rstripChars(line, "\r") === DELIMITER) return nl !== -1 ? nl + 1 : pre.length;
     if (nl === -1) return null;
     idx = nl + 1;
   }
 }
 
-// lens.py: re.match(r'\s*spec_version\s*:\s*(.+?)\s*$', line), with Python's \s.
-const FM_SPEC_RE = new RegExp(`^${PY_WS}*spec_version${PY_WS}*:${PY_WS}*([^\\n]+?)${PY_WS}*$`);
+/** One frontmatter line read as lens.py reads it:
+ *  re.match(r'[ \t]*(?:spec_version|"spec_version"|\'spec_version\')[ \t]*:', line),
+ *  then the rest of the line with spaces and tabs trimmed and every quote
+ *  character at either end removed. null when the line does not carry the key,
+ *  or when that value is empty or only spaces and tabs: such a line is not the
+ *  declaration (ERRATA E13). */
+function specVersionLine(line: string): string | null {
+  let rest = stripLeft(line);
+  const key = SPEC_VERSION_KEYS.find((k) => rest.startsWith(k));
+  if (key === undefined) return null;
+  rest = stripLeft(rest.slice(key.length));
+  if (!rest.startsWith(":")) return null;
+  const value = stripChars(stripChars(rest.slice(1), YAML_BLANK), "\"'");
+  return stripChars(value, YAML_BLANK) === "" ? null : value;
+}
 
-/** lens.py parse_frontmatter(), plus spec §3.1: a frontmatter block that never
- *  declares spec_version is reported (lens.py accepts it). */
+function stripLeft(s: string): string {
+  let a = 0;
+  while (a < s.length && YAML_BLANK.includes(s[a])) a++;
+  return s.slice(a);
+}
+
+/** lens.py parse_frontmatter(): ok only when, after one optional leading U+FEFF,
+ *  the first line is exactly '---' (trailing CRs ignored) and a later line is
+ *  exactly '---'. spec is the value of the first spec_version line before the
+ *  closing line that has a non-empty value, or null. */
 function parseFrontmatter(raw: string): { ok: boolean; spec: string | null; reason: string | null } {
-  const lines = (raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).split("\n");
-  if (lines[0].replace(/\r+$/, "") !== "---") {
+  const lines = (raw.startsWith(BOM) ? raw.slice(1) : raw).split("\n");
+  if (rstripChars(lines[0], "\r") !== DELIMITER) {
     return { ok: false, spec: null, reason: "missing opening '---' frontmatter delimiter" };
   }
   let spec: string | null = null;
   for (let k = 1; k < lines.length; k++) {
-    const ln = lines[k].replace(/\r+$/, "");
-    if (ln === "---") {
-      return spec === null
-        ? { ok: false, spec: null, reason: "missing required spec_version" }
-        : { ok: true, spec, reason: null };
-    }
-    const m = ln.match(FM_SPEC_RE);
-    if (m && spec === null) spec = pyStrip(m[1]).replace(/^["']+/, "").replace(/["']+$/, "");
+    const ln = rstripChars(lines[k], "\r");
+    if (ln === DELIMITER) return { ok: true, spec, reason: null };
+    if (spec === null) spec = specVersionLine(ln);
   }
   return { ok: false, spec, reason: "missing closing '---' frontmatter delimiter" };
 }
@@ -270,8 +338,9 @@ function hasLoneSurrogate(x: PyValue | string): boolean {
   return false;
 }
 
-function findNfcCollisions(x: PyValue, path = ""): string[] {
-  const out: string[] = [];
+// Both scans append to one list as they walk: spreading a child's results into
+// push() runs out of call stack on an array of some 130,000 numbers.
+function findNfcCollisions(x: PyValue, path = "", out: string[] = []): string[] {
   if (isDict(x)) {
     const normToOrig = new Map<string, string>();
     for (const k of x.keys()) {
@@ -281,18 +350,17 @@ function findNfcCollisions(x: PyValue, path = ""): string[] {
         out.push(`${pyStrRepr(path ? `${path}.${k}` : k)} collides with ${pyStrRepr(prior)} under NFC`);
       } else if (prior === undefined) normToOrig.set(nk, k);
     }
-    for (const [k, v] of x) out.push(...findNfcCollisions(v, path ? `${path}.${k}` : k));
+    for (const [k, v] of x) findNfcCollisions(v, path ? `${path}.${k}` : k, out);
   } else if (Array.isArray(x)) {
-    x.forEach((v, idx) => out.push(...findNfcCollisions(v, `${path}[${idx}]`)));
+    x.forEach((v, idx) => findNfcCollisions(v, `${path}[${idx}]`, out));
   }
   return out;
 }
 
-function findNumericPaths(x: PyValue, path = ""): string[] {
-  const out: string[] = [];
+function findNumericPaths(x: PyValue, path = "", out: string[] = []): string[] {
   if (typeof x === "number" || typeof x === "bigint" || x instanceof PyFloat) out.push(path);
-  else if (Array.isArray(x)) x.forEach((v, idx) => out.push(...findNumericPaths(v, `${path}[${idx}]`)));
-  else if (isDict(x)) for (const [k, v] of x) out.push(...findNumericPaths(v, path ? `${path}.${k}` : k));
+  else if (Array.isArray(x)) x.forEach((v, idx) => findNumericPaths(v, `${path}[${idx}]`, out));
+  else if (isDict(x)) for (const [k, v] of x) findNumericPaths(v, path ? `${path}.${k}` : k, out);
   return out;
 }
 
@@ -314,12 +382,14 @@ function checkConformance(
   const get = (k: string): PyValue | null => (payload.has(k) ? (payload.get(k) as PyValue) : null);
 
   if (!fmOk) {
-    errors.push(fmReason === "missing required spec_version"
-      ? "YAML frontmatter missing required spec_version"
-      : `YAML frontmatter missing or malformed: ${fmReason}`);
+    errors.push(`YAML frontmatter missing or malformed: ${fmReason}`);
+  } else if (fmSpec === null) {
+    // E13: spec §3.1 requires the frontmatter to declare spec_version. One
+    // issue, and no E5 mismatch warning on top.
+    errors.push("YAML frontmatter does not declare spec_version (spec §3.1)");
   } else {
     const sv = get("spec_version");
-    if (fmSpec !== null && typeof sv === "string" && fmSpec !== sv) {
+    if (typeof sv === "string" && fmSpec !== sv) {
       warnings.push(`frontmatter spec_version ${pyStrRepr(fmSpec)} does not match sealed payload spec_version ${pyStrRepr(sv)}`);
     }
   }
@@ -414,9 +484,8 @@ export async function bodyHashOf(bodyText: string, applyNfc = false): Promise<st
 /** Extract the body text the verifier hashes: between the frontmatter close and
  *  the last payload marker. Returns null when not extractable. */
 export function extractBodyText(raw: string): string | null {
-  const markerIdx = lastBodyMarkerStart(raw);
-  if (markerIdx < 0) return null;
-  const pre = raw.slice(0, markerIdx);
+  const pre = textBeforeLastMarker(raw);
+  if (pre === null) return null;
   const start = findBodyStart(pre);
   return start === null ? null : pre.slice(start);
 }
@@ -476,9 +545,31 @@ function extractHtmlPayloadJson(raw: string): string | null {
   const beforeEnd = raw.lastIndexOf("<!--", endTok);
   if (beforeEnd < 0 || beforeEnd <= afterStart) return null;
   const between = raw.slice(afterStart + 3, beforeEnd);
-  // `between` is bounded by the payload region, so a scoped regex here is safe.
-  const script = between.match(/<script[^>]*>([\s\S]*?)<\/script>/i);
-  return (script ? script[1] : between).trim();
+  return (scriptContent(between) ?? between).trim();
+}
+
+/** Index of `needle` (lower-case ASCII) in `text` at or after `from`, ASCII
+ *  letters compared without case; -1 when absent. */
+function indexOfIgnoringAsciiCase(text: string, needle: string, from: number): number {
+  const lower = (c: number) => (c >= 0x41 && c <= 0x5a ? c + 0x20 : c);
+  for (let i = from; i + needle.length <= text.length; i++) {
+    let k = 0;
+    while (k < needle.length && lower(text.charCodeAt(i + k)) === needle.charCodeAt(k)) k++;
+    if (k === needle.length) return i;
+  }
+  return -1;
+}
+
+/** The first group of /<script[^>]*>([\s\S]*?)<\/script>/i, or null, found with
+ *  plain searches. Only the first "<script" can open a match: a later one has
+ *  no ">" or "</script>" after it that the first lacks. */
+function scriptContent(text: string): string | null {
+  const open = indexOfIgnoringAsciiCase(text, "<script", 0);
+  if (open === -1) return null;
+  const tagEnd = text.indexOf(">", open + "<script".length);
+  if (tagEnd === -1) return null;
+  const close = indexOfIgnoringAsciiCase(text, "</script>", tagEnd + 1);
+  return close === -1 ? null : text.slice(tagEnd + 1, close);
 }
 
 const NOT_V1_ISSUE = (format: string) =>
@@ -585,11 +676,9 @@ async function verifyHtmlEnvelope(raw: string): Promise<LensResult> {
  *  Assumes the same base64 encoding as B64 blocks; a raw-JSON or otherwise-encoded
  *  variant returns null and the file surfaces as "no payload block found". */
 function tryDecodeBareBlock(raw: string): Record<string, unknown> | null {
-  const re = new RegExp(BARE_BLOCK_RE.source, "g");
-  let last: string | null = null;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) last = m[1];
-  if (last === null) return null;
+  const found = findBlocks(raw, BARE_BEGIN, BARE_END, beginMarkerEol(raw, BARE_BEGIN));
+  if (found.length === 0) return null;
+  const last = found[found.length - 1];
   try {
     const parsed = parsePlainJson(decodeUtf8(decodeBase64Strict(last)));
     return isObj(parsed) ? parsed : null;
@@ -601,16 +690,13 @@ function tryDecodeBareBlock(raw: string): Record<string, unknown> | null {
 /* ---- public entry point ---- */
 
 export async function verify(raw: string): Promise<LensResult> {
-  // Bound work before any block regex runs. The marker extractors use lazy
-  // wildcards that backtrack toward O(n^2) on adversarial input with a missing
-  // end marker; a real sealed note is far under this, so oversized files are
-  // refused rather than scanned. (The 0.1 path uses linear extraction already.)
+  // A real sealed note is far under this size, so an oversized file is refused
+  // rather than read.
   if (raw.length > MAX_RAW_BYTES) return unreadable("file too large to verify", 0);
 
-  const blocks: string[] = [];
-  const re = new RegExp(BLOCK_RE.source, "g");
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) blocks.push(m[1]);
+  // A BEGIN marker line ends in a bare LF. Only a file with no such line has
+  // its CRLF-ended BEGIN marker lines read instead (ERRATA E15).
+  const blocks = findBlocks(raw, KNOBE_BEGIN_B64, KNOBE_END_B64, beginMarkerEol(raw, KNOBE_BEGIN_B64));
   if (blocks.length === 0) {
     // No PEM/B64 block. A KNOBE.AI 0.1 HTML-comment envelope is a separate
     // serialization with its own, weaker hash check — reported as "not-v1".
@@ -678,8 +764,7 @@ export async function verify(raw: string): Promise<LensResult> {
   let bodyVerified: BodyVerified = "omitted";
   if (state === "verified" && payload.has("body_hash") && n === 1) {
     // A block at byte 0 has no marker line before it: no frontmatter, no body.
-    const markerIdx = lastBodyMarkerStart(raw);
-    const pre = markerIdx >= 0 ? raw.slice(0, markerIdx) : "";
+    const pre = textBeforeLastMarker(raw) ?? "";
     const bodyStart = findBodyStart(pre);
     if (bodyStart === null) {
       return unreadable("body_hash present but YAML frontmatter delimiters not found", n, plain);
