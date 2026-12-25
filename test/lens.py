@@ -173,7 +173,12 @@ def find_nfc_collisions(obj, path=""):
 def safe(value, limit=300):
     """Render a (possibly payload-derived) value safely for terminal output:
     escape C0/C1 control characters and DEL so a crafted string cannot spoof
-    the report or inject ANSI escape sequences. Non-strings -> repr."""
+    the report or inject ANSI escape sequences; escape bidi overrides and
+    isolates and line/paragraph separators (U+202A-202E, U+2066-2069,
+    U+2028/2029), which can visually reorder text, as knobe-core.js safe()
+    does; and escape unpaired surrogates (from a \\uD800 escape, or a file
+    name that is not UTF-8), which cannot be printed as UTF-8. Non-strings ->
+    repr. limit=None keeps the whole text."""
     if not isinstance(value, str):
         return repr(value)
     out = []
@@ -181,10 +186,13 @@ def safe(value, limit=300):
         o = ord(ch)
         if o < 0x20 or o == 0x7f or 0x80 <= o <= 0x9f:
             out.append(f"\\x{o:02x}")
+        elif (0x202a <= o <= 0x202e or 0x2066 <= o <= 0x2069 or o in (0x2028, 0x2029)
+              or 0xd800 <= o <= 0xdfff):
+            out.append(f"\\u{o:04x}")
         else:
             out.append(ch)
     rendered = "".join(out)
-    if len(rendered) > limit:
+    if limit is not None and len(rendered) > limit:
         rendered = rendered[:limit] + "…"
     return rendered
 
@@ -193,7 +201,9 @@ def parse_frontmatter(raw):
     """Return (ok, fm_spec, reason). ok is True only when a YAML frontmatter
     block is present: the first line is exactly '---' and a later line is
     exactly '---'. fm_spec is the frontmatter's declared spec_version if found
-    before the closing delimiter."""
+    before the closing delimiter: the value of the first line that carries the
+    key, bare or in single or double quotes, with a non-empty value. Only
+    spaces and tabs count as whitespace in that line (ERRATA E13)."""
     if raw.startswith('﻿'):
         raw = raw[1:]
     lines = raw.split('\n')
@@ -203,9 +213,14 @@ def parse_frontmatter(raw):
     for i in range(1, len(lines)):
         if lines[i].rstrip('\r') == '---':
             return (True, fm_spec, None)
-        m = re.match(r'\s*spec_version\s*:\s*(.+?)\s*$', lines[i].rstrip('\r'))
+        line = lines[i].rstrip('\r')
+        m = re.match(r'[ \t]*(?:spec_version|"spec_version"|\'spec_version\')[ \t]*:', line)
         if m and fm_spec is None:
-            fm_spec = m.group(1).strip().strip('"\'')
+            # Trim spaces and tabs, then every quote character at either end.
+            # An empty value is not the declaration, so keep looking.
+            value = line[m.end():].strip(' \t').strip('"\'')
+            if value.strip(' \t'):
+                fm_spec = value
     return (False, fm_spec, "missing closing '---' frontmatter delimiter")
 
 
@@ -213,10 +228,14 @@ def _find_body_start(pre):
     """Given the text before the last BEGIN marker, return the offset where the
     body begins: immediately after the closing '---' frontmatter line. Line-
     exact (a '---' must occupy its own line), so a '---' substring inside a
-    value is not mistaken for the delimiter. Returns None if no frontmatter."""
-    if not (pre.startswith('---\n') or pre.startswith('---\r\n')):
+    value is not mistaken for the delimiter. Returns None if no frontmatter.
+    One leading U+FEFF is skipped and trailing CRs on the opening line are
+    ignored, the same test parse_frontmatter applies (ERRATA E14)."""
+    off = 1 if pre.startswith('\ufeff') else 0
+    nl0 = pre.find('\n', off)
+    if nl0 == -1 or pre[off:nl0].rstrip('\r') != '---':
         return None
-    idx = pre.index('\n') + 1            # start of line 2
+    idx = nl0 + 1                        # start of line 2
     while True:
         nl = pre.find('\n', idx)
         line = pre[idx:nl] if nl != -1 else pre[idx:]
@@ -225,6 +244,20 @@ def _find_body_start(pre):
         if nl == -1:
             return None
         idx = nl + 1
+
+
+BEGIN_MARKER = '-----BEGIN KNOBE B64-----'
+
+
+def _begin_marker_eol(raw):
+    """Return the line ending BEGIN marker lines are read with: a bare LF if
+    any line of the file is the marker text followed by LF with no CR before
+    it, otherwise CRLF (ERRATA E15). Lines are found by LF, so a file that
+    uses CR alone as its line ending has no marker line in either form."""
+    lf_line = BEGIN_MARKER + '\n'
+    if raw.startswith(lf_line) or ('\n' + lf_line) in raw:
+        return '\n'
+    return '\r\n'
 
 
 def _unreadable(reason, blocks, payload=None):
@@ -245,7 +278,13 @@ def check_conformance(payload, missing, fm_ok, fm_reason, fm_spec, block_count):
     #    frontmatter block; without it the file is not a conformant KNOBE.
     if not fm_ok:
         errors.append(f"YAML frontmatter missing or malformed: {fm_reason}")
-    elif (fm_spec is not None and isinstance(payload.get("spec_version"), str)
+    elif not fm_spec or not fm_spec.strip(' \t'):
+        # E13: §3.1 requires the frontmatter to declare spec_version. A missing
+        # line, or a value that is empty or only spaces and tabs once its
+        # quotes are stripped, counts as not declared: one issue, and no E5
+        # warning on top.
+        errors.append("YAML frontmatter does not declare spec_version (spec §3.1)")
+    elif (isinstance(payload.get("spec_version"), str)
           and fm_spec != payload.get("spec_version")):
         warnings.append(f"frontmatter spec_version {fm_spec!r} does not match "
                         f"sealed payload spec_version {payload.get('spec_version')!r}")
@@ -340,9 +379,9 @@ def verify(path):
         with open(path, "rb") as fh:
             raw_bytes = fh.read()
     except FileNotFoundError:
-        return _unreadable(f"file not found: {path}", [])
+        return _unreadable(f"file not found: {safe(path, None)}", [])
     except IsADirectoryError:
-        return _unreadable(f"path is a directory, not a file: {path}", [])
+        return _unreadable(f"path is a directory, not a file: {safe(path, None)}", [])
     except OSError as e:
         return _unreadable(f"could not read file: {e}", [])
     try:
@@ -350,8 +389,13 @@ def verify(path):
     except UnicodeDecodeError as e:
         return _unreadable(f"file is not valid UTF-8: {e}", [])
 
+    # A BEGIN marker line ends in a bare LF. Only when the file has no such
+    # line is a BEGIN marker line ending in CRLF recognized instead (ERRATA
+    # E15), so a file saved with CRLF line endings throughout still verifies.
+    # In a file read in the LF form, a CRLF-form marker line is ordinary text.
+    begin_eol = _begin_marker_eol(raw)
     blocks = re.findall(
-        r'(?:^|\n)-----BEGIN KNOBE B64-----\n(.*?)\n-----END KNOBE B64-----',
+        r'(?:^|\n)' + BEGIN_MARKER + begin_eol + r'(.*?)\n-----END KNOBE B64-----',
         raw, re.DOTALL)
     if not blocks:
         return _unreadable("no payload block found", blocks)
@@ -446,7 +490,7 @@ def verify(path):
     body_result = None
     body_verified = "omitted"
     if state == "verified" and "body_hash" in payload and len(blocks) == 1:
-        b64_marker = '\n-----BEGIN KNOBE B64-----\n'
+        b64_marker = '\n' + BEGIN_MARKER + begin_eol
         # rfind (not rindex): a file that begins with the BEGIN marker at byte 0
         # has no preceding newline, so the marker-with-newline is absent. Treat
         # the pre-marker text as empty -> _find_body_start returns None -> the
@@ -493,7 +537,7 @@ def _print_human(r):
         print(f"status:            unreadable ({safe(str(r.get('reason')))})")
         print(f"conformance:       {r['conformance']}")
         for issue in r.get("conformance_issues", []):
-            print(f"  - {issue}")
+            print(f"  - {safe(issue, None)}")
         return _exit_code(r)
 
     p = r["payload"]
@@ -502,7 +546,7 @@ def _print_human(r):
     print(f"quarantine_status: {safe(str(p.get('quarantine_status')))}")
     print(f"privacy_level:     {safe(str(p.get('privacy_level')))}")
     print(f"computed_hash:     {r['computed']}")
-    print(f"stored_hash:       {r['stored']}")
+    print(f"stored_hash:       {safe(str(r['stored']))}")
     print(f"status:            {st}")
     if r["multiple_blocks"]:
         print(f"WARNING:           multiple payload blocks present. Evaluated "
@@ -510,7 +554,7 @@ def _print_human(r):
     print(f"body_verified:     {r['body_verified']}")
     print(f"conformance:       {r['conformance']}")
     for issue in r["conformance_issues"]:
-        print(f"  - {issue}")
+        print(f"  - {safe(issue, None)}")
     if st in ("verified", "verified-body-modified"):
         print("note: integrity verified. Integrity is not truth — inspect before trusting.")
     if st == "verified-body-modified":

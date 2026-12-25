@@ -10,12 +10,9 @@
  *
  *   python3 test/gen_lens_parity.py path/to/lens.py test/lens-parity.json --label "..."
  *
- * The oracle is test/lens.py (upstream 6132595) with the pending upstream
- * display-escaping patch applied (safe() escapes bidi controls and unpaired
- * surrogates). Two cases depend on that patch: on test/lens.py as committed,
- * x-dup-key-surrogate crashes (UnicodeEncodeError, so the generator stops) and
- * x-dup-key-bidi-ansi leaves U+202E raw in its reason. Until the patch lands,
- * regenerate from a lens.py with it applied.
+ * The oracle is test/lens.py, upstream lens.py as it stands in
+ * KnobeOne/knobe-protocol PR #52 (249b1a9): the rulings E13, E14 and E15, and
+ * the display escaping of safe().
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -39,20 +36,11 @@ const fixture: { oracle: string; cases: Case[] } = JSON.parse(
   readFileSync(join(process.cwd(), "test", "lens-parity.json"), "utf-8"),
 );
 
-const SPEC_3_1 = "spec §3.1: the frontmatter must declare spec_version (lens.py does not check)";
-const CRLF = "CR-tolerant block markers (lens.py matches LF only and finds no block)";
 const RECURSION = "lens.py reaches CPython's recursion limit and reports a verifier error with no block count";
 
 /** Where lens-core deliberately reports something else, and what it reports.
  *  Each entry must still differ from lens.py, so a stale entry is caught. */
 const DIFFERS: Record<string, { why: string; state: string; conformance: string }> = {
-  "fm-crlf-with-body": { why: SPEC_3_1, state: "verified", conformance: "invalid" },
-  "fm-double-cr": { why: SPEC_3_1, state: "verified", conformance: "invalid" },
-  "fm-bom": { why: SPEC_3_1, state: "verified", conformance: "invalid" },
-  "fm-spec-empty": { why: SPEC_3_1, state: "verified", conformance: "invalid" },
-  "fm-spec-after-close-ignored": { why: SPEC_3_1, state: "verified", conformance: "invalid" },
-  "fm-spec-not-prefix": { why: SPEC_3_1, state: "verified", conformance: "invalid" },
-  "block-crlf-markers": { why: CRLF, state: "verified", conformance: "valid" },
   "x-depth-2000": { why: RECURSION, state: "unreadable", conformance: "invalid" },
 };
 
@@ -96,7 +84,7 @@ const decode = (b64: string) =>
 
 describe(`lens-core matches ${fixture.oracle}`, () => {
   it("covers the whole battery", () => {
-    expect(fixture.cases).toHaveLength(156);
+    expect(fixture.cases).toHaveLength(193);
     for (const name of [...Object.keys(DIFFERS), ...NOT_TEXT]) {
       expect(fixture.cases.some((c) => c.name === name), name).toBe(true);
     }

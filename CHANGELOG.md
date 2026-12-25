@@ -6,6 +6,48 @@ All notable changes to KNOBE Lens are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Verification follows three protocol rulings as `lens.py` implements them in
+  [KnobeOne/knobe-protocol PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52),
+  which is not merged yet:
+  - **E13.** The frontmatter's `spec_version` may be written with a quoted key.
+    Only spaces and tabs count as whitespace on that line, and the first line
+    with a value that is not empty is the declaration. A frontmatter that
+    declares none is reported as "YAML frontmatter does not declare
+    spec_version (spec §3.1)"; the earlier wording was Lens's own.
+  - **E14.** A leading byte-order mark and trailing carriage returns on the
+    `---` lines no longer stop the body from being found, so such a note with an
+    unchanged body now reports body verified **yes**.
+  - **E15.** A note saved with CRLF line endings throughout verifies. A payload
+    block written with CRLF inside a note whose own marker line ends in LF is
+    ordinary text. A note whose lines end in a doubled carriage return
+    (`\r\r\n`) is now **unreadable**, as it is in `lens.py`; Lens used to
+    accept it.
+- The test oracle `test/lens.py` is the copy in that pull request (`249b1a9`).
+  The parity battery has 193 files, 37 of them new cases for the three rulings,
+  and Lens no longer differs from `lens.py` on any of them except the nesting
+  depth case.
+- **Seal current note as KNOBE**, **Save with KNOBE details…** and the
+  dashboard's re-seal button no longer replace a seal that Lens cannot
+  read. A new seal carries the old one's lineage, attribution and extension
+  fields over, and an unreadable seal has none to give, so they were lost
+  without a word. Lens now leaves the note as it is and says "Not re-sealed:
+  KNOBE Lens can't read this note's seal. To seal the note afresh, remove the
+  old payload block first."
+
+### Fixed
+
+- Verifying and sealing no longer slow down on long runs of spaces, line breaks
+  or carriage returns, or on many BEGIN marker lines with no END marker. An
+  81 KB note could take 5 seconds to verify, and a 200 KB note 26 seconds to
+  prepare for re-sealing.
+- A KNOBE.AI 0.1 note with many unclosed `<script` tags no longer slows
+  verification: a 140 KB note took 1.5 seconds.
+- A payload holding an array of about 130,000 numbers or more no longer makes
+  verification throw, which left the note out of the dashboard. It is now
+  reported as `lens.py` reports it.
+
 ## [0.11.7] - 2026-11-15
 
 ### Changed
