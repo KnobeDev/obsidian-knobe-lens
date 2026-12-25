@@ -40,9 +40,10 @@ All notable changes to KNOBE Lens are documented here. The format follows
   code point). Verifiers with a newer Unicode version could compute a different
   hash for it. This is the check the protocol's `knobe-core.js` makes when it
   seals. The note's body may still hold such a character, unless **Embed body
-  snapshot** is on, because that puts a copy of the body among the sealed
-  details. Lens names the character: "Not sealed: the details contain U+0378,
-  a character this version of Obsidian does not recognize, so verifiers could
+  snapshot (self-contained restore)** is on, because that puts a copy of the
+  body among the sealed details. Lens names the character it found. For
+  U+0378, for example, it says: "Not sealed: the details contain U+0378, a
+  character this version of Obsidian does not recognize, so verifiers could
   disagree about the seal. Remove it, or update Obsidian."
 
 ### Fixed
