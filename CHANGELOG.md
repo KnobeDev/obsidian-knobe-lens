@@ -35,6 +35,15 @@ All notable changes to KNOBE Lens are documented here. The format follows
   without a word. Lens now leaves the note as it is and says "Not re-sealed:
   KNOBE Lens can't read this note's seal. To seal the note afresh, remove the
   old payload block first."
+- Sealing refuses a title, summary or other sealed detail that holds a
+  character this version of Obsidian does not recognize (an unassigned Unicode
+  code point). Verifiers with a newer Unicode version could compute a different
+  hash for it. This is the check the protocol's `knobe-core.js` makes when it
+  seals. The note's body may still hold such a character, unless **Embed body
+  snapshot** is on, because that puts a copy of the body among the sealed
+  details. Lens names the character: "Not sealed: the details contain U+0378,
+  a character this version of Obsidian does not recognize, so verifiers could
+  disagree about the seal. Remove it, or update Obsidian."
 
 ### Fixed
 

@@ -231,6 +231,40 @@ export interface SealOptions {
   embedBody?: boolean;
 }
 
+/** Thrown by sealKnobe() when a payload key or text value holds a code point
+ *  that this runtime's Unicode tables leave unassigned. NFC of such text can
+ *  change in a later Unicode version, so verifiers could disagree about the
+ *  payload hash (KnobeOne/knobe-protocol issue #33). Same rule as the
+ *  assertAssigned() check in the protocol's knobe-core.js. */
+export class UnassignedCodePointError extends Error {
+  /** The code point as U+XXXX. */
+  readonly codePoint: string;
+  constructor(codePoint: string) {
+    super(`the payload contains ${codePoint}, which this Unicode version leaves unassigned`);
+    this.name = "UnassignedCodePointError";
+    this.codePoint = codePoint;
+  }
+}
+
+const UNASSIGNED = /\p{Cn}/u;
+
+function assertAssigned(value: unknown): void {
+  if (typeof value === "string") {
+    const m = UNASSIGNED.exec(value);
+    if (!m) return;
+    const hex = (m[0].codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0");
+    throw new UnassignedCodePointError(`U+${hex}`);
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) assertAssigned(v);
+  } else if (value !== null && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      assertAssigned(k);
+      assertAssigned(v);
+    }
+  }
+}
+
 export async function sealKnobe(
   frontmatter: string, body: string, fields: SealFields, opts: SealOptions = {},
 ): Promise<string> {
@@ -242,6 +276,7 @@ export async function sealKnobe(
     delete payload.instructions;
   }
   if (opts.embedBody) payload.ext_body_snapshot = trimmedBody;
+  assertAssigned(payload);
   payload.body_hash = await bodyHashOf(trimmedBody);
   payload.payload_hash = await payloadHashOf(payload);
   const b64 = toBase64Utf8(JSON.stringify(payload)).replace(/(.{76})/g, "$1\n");
